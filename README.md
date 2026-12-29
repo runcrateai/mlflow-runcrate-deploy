@@ -9,7 +9,7 @@ MLflow deployment plugin for [Runcrate](https://www.runcrate.ai), an AI cloud fo
 - **Native MLflow plugin integration:** Registers the `runcrate` entry point under `mlflow.deployments`, supporting both Python (`mlflow.deployments.get_deploy_client("runcrate")`) and the `mlflow deployments` CLI (`create`, `update`, `list`, `get`, `predict`, `delete`, `run-local`, and `help`).
 - **Managed HTTPS endpoints:** Provisions a Runcrate GPU instance, boots `mlflow models serve`, and attaches a Runcrate HTTPS link (`https://<port>-<instance>.runcrate.app`) with `/ping` readiness verification.
 - **Flexible model sourcing:** Supports remote artifact URIs (`s3://`, `gs://`, `https://`, or `runs:/` / `models:/` backed by a remote MLflow Tracking Server), persistent Runcrate storage volumes (`storage_id` mounted at `/workspace/...`), and direct upload of compact local MLflow model directories (up to ~550 KB compressed).
-- **Zero-downtime blue/green updates:** `update_deployment` provisions and health-checks the replacement instance before terminating the previous generation, leaving the live deployment intact if the new build fails.
+- **Safe blue/green replacement updates:** `update_deployment` provisions and health-checks the replacement instance before terminating the previous generation, leaving the live deployment intact if the new build fails. Each update allocates a new instance HTTPS URL, so `client.predict()` resolves the active generation automatically while direct HTTP callers holding a saved `endpoint_url` must refresh it from `get_deployment()` or the `update_deployment()` return value.
 - **Security and cost guardrails:** Delivers environment variables and optional `/invocations` Bearer auth tokens strictly through Runcrate's encrypted launch environment (`env_vars`), supports IP-allowlisted HTTPS links (`endpoint_access="ips"`), enforces `max_hourly_rate` / `expected_hourly_rate` guardrails, and cleans up failed boots automatically.
 
 ## Installation
@@ -78,11 +78,12 @@ print("Predictions:", response.get_predictions())
 print(client.list_deployments())
 print(client.get_deployment("fraud-classifier"))
 
-# Zero-downtime blue/green update to a new model version
-client.update_deployment(
+# Blue/green replacement update to a new model version (returns the new endpoint_url)
+updated = client.update_deployment(
     name="fraud-classifier",
     model_uri="s3://my-bucket/mlflow/fraud-classifier-v2",
 )
+print("Updated Endpoint URL:", updated["endpoint_url"])
 
 # Tear down the GPU instance
 client.delete_deployment("fraud-classifier")
@@ -118,7 +119,7 @@ mlflow deployments delete -t runcrate --name fraud-classifier
 
 By default, Runcrate HTTPS links for programmatic model serving use `endpoint_access="public"`. For production endpoints, combine one or both of these protections:
 
-1. **Bearer token authentication (`auth_token`):** Pass `config={"auth_token": "..."}` or set `MLFLOW_RUNCRATE_AUTH_TOKEN`. `mlflow models serve` binds exclusively to `127.0.0.1` inside the instance while a lightweight local proxy enforces constant-time Bearer token authentication on `/invocations` (keeping `GET /ping` and `GET /health` available for health probes). The token is delivered exclusively via Runcrate's encrypted launch environment (`env_vars`), never embedded in the boot script.
+1. **Bearer token authentication (`auth_token`):** Pass `config={"auth_token": "..."}` or set `MLFLOW_RUNCRATE_AUTH_TOKEN`. `mlflow models serve` binds exclusively to `127.0.0.1` inside the instance while a lightweight local proxy enforces constant-time Bearer token authentication on `/invocations` (keeping `GET /ping` and `GET /health` available for health probes). The token is delivered exclusively via Runcrate's encrypted launch environment (`env_vars`), never embedded in the boot script. Tokens passed only via `config={"auth_token": ...}` are kept in memory per client instance (not stored in Runcrate metadata), so when calling `update_deployment` from a new process or CLI invocation, set `MLFLOW_RUNCRATE_AUTH_TOKEN` or re-pass `config={"auth_token": ...}`; the plugin refuses to replace an authenticated deployment without a token unless you explicitly opt out with `config={"auth_token": None}` (or `-C auth_token=`).
 2. **IP-allowlisted HTTPS links (`endpoint_access="ips"`):** Restrict traffic at Runcrate's HTTPS proxy to specific CIDR blocks (for example `config={"endpoint_access": "ips", "endpoint_sources": ["203.0.113.10/32"]}`). IP-restricted and workspace-gated links automatically select a firewall-managed VM.
 
 ## Configuration Reference
@@ -154,7 +155,7 @@ Live GPU availability and current rates can be queried via `GET /api/v1/instance
 | `install_model_deps` | `bool` | `True` | Install the model's `requirements.txt` on boot when present. |
 | `use_system_python` | `bool` | `False` | Use system `python3` instead of an isolated venv (useful with prebuilt ML templates). |
 | `env_vars` | `dict` | `{}` | Extra encrypted environment variables (`RUNCRATE_*` and `MLFLOW_RUNCRATE_*` prefixes are reserved). |
-| `wait_ready` | `bool` | `True` | Wait for instance boot and `/ping` readiness (`public` links) before returning. |
+| `wait_ready` | `bool` | `True` | Wait for instance boot and `/ping` readiness before returning (probed over HTTPS for `public` links, and over instance loopback via `/exec` for `ips` and `workspace` links). |
 | `ready_timeout_seconds` | `float` | `600.0` | Maximum seconds to wait for instance boot and server readiness. |
 | `poll_interval_seconds` | `float` | `5.0` | Seconds between readiness polls. |
 | `predict_timeout_seconds` | `float` | `120.0` | HTTP request timeout for `predict()` calls. |

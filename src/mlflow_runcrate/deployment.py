@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -31,8 +32,10 @@ from mlflow.protos.databricks_pb2 import (
 )
 
 from mlflow_runcrate.bootstrap import (
+    REMOTE_AUTH_PROXY_PATH,
     REMOTE_BUNDLE_B64_PATH,
     REMOTE_BUNDLE_READY_PATH,
+    REMOTE_WORK_DIR,
     build_launch_env,
     encode_launch_script,
     prepare_model_source,
@@ -65,10 +68,38 @@ logger = logging.getLogger(__name__)
 DEFAULT_FLAVOR = "python_function"
 _ACTIVE_IGNORE_STATUSES = frozenset({"terminated"})
 _FAILED_BOOT_STATUSES = frozenset({"error", "terminated"})
+_PROBEABLE_STATUSES = frozenset({"running", "deployed"})
 _MLFLOW_SCORING_KEYS = frozenset(
     {"dataframe_split", "dataframe_records", "instances", "inputs", "messages"}
 )
 _AUTH_TOKEN_ENV = "MLFLOW_RUNCRATE_AUTH_TOKEN"
+
+
+def _build_local_ping_command(port: int) -> str:
+    """Build a loopback HTTP readiness check command for non-public (ips/workspace) VMs."""
+    py_code = (
+        "import http.client, sys\n"
+        "for path in ('/ping', '/health'):\n"
+        "    conn = None\n"
+        "    try:\n"
+        f"        conn = http.client.HTTPConnection('127.0.0.1', {int(port)}, timeout=5)\n"
+        "        conn.request('GET', path)\n"
+        "        code = conn.getresponse().status\n"
+        "    except Exception as exc:\n"
+        "        print(f'ERR:{exc}')\n"
+        "        sys.exit(1)\n"
+        "    finally:\n"
+        "        if conn is not None:\n"
+        "            conn.close()\n"
+        "    if code == 200:\n"
+        "        sys.exit(0)\n"
+        "    if code not in (404, 405):\n"
+        "        print(f'HTTP {code} from {path}')\n"
+        "        sys.exit(1)\n"
+        "print('HTTP 404/405 from /ping and /health')\n"
+        "sys.exit(1)\n"
+    )
+    return f"python3 -c {shlex.quote(py_code)}"
 
 
 def _parse_target_uri(target_uri: str) -> str | None:
@@ -394,6 +425,121 @@ class RuncrateDeploymentClient(BaseDeploymentClient):
                 )
             time.sleep(min(poll_interval, remaining))
 
+    def _wait_for_local_endpoint_ready(
+        self,
+        *,
+        instance_id: str,
+        port: int,
+        deadline: float,
+        poll_interval: float,
+    ) -> None:
+        """Verify /ping (or /health) over loopback via /exec for ips/workspace links."""
+        probe_cmd = _build_local_ping_command(port)
+        last_error = "no response"
+        while True:
+            try:
+                status_info = self._client.get_instance_status(instance_id)
+                inst_status = str(status_info.get("status") or "").lower()
+                if inst_status in _FAILED_BOOT_STATUSES:
+                    raise MlflowException(
+                        f"Runcrate instance {instance_id} entered status {inst_status!r} "
+                        "while waiting for the model server to become ready.",
+                        error_code=INTERNAL_ERROR,
+                    )
+            except RuncrateAPIError as exc:
+                last_error = str(exc)
+
+            remaining = deadline - time.monotonic()
+            timeout_ms = min(15_000, max(3_000, int(max(1.0, remaining) * 1000)))
+            try:
+                result = self._client.exec_command(
+                    instance_id,
+                    probe_cmd,
+                    timeout_ms=timeout_ms,
+                )
+                if result.exit_code == 0:
+                    return
+                detail = result.output.strip()[:200]
+                last_error = detail or f"probe exited with code {result.exit_code}"
+            except RuncrateAuthError as exc:
+                raise MlflowException(str(exc), error_code=INTERNAL_ERROR) from exc
+            except RuncrateAPIError as exc:
+                if exc.status_code in {401, 403, 404, 409}:
+                    raise MlflowException(
+                        f"Cannot verify readiness on Runcrate instance {instance_id} via /exec: "
+                        f"{exc}",
+                        error_code=INTERNAL_ERROR,
+                    ) from exc
+                last_error = str(exc)
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise MlflowException(
+                    f"Timed out waiting for MLflow server on instance {instance_id} "
+                    f"(127.0.0.1:{port}) to respond on /ping or /health "
+                    f"(last error: {last_error}). Inspect /var/log/mlflow-runcrate.log "
+                    f"on instance {instance_id} for details.",
+                    error_code=INTERNAL_ERROR,
+                )
+            time.sleep(min(poll_interval, remaining))
+
+    def _detect_existing_auth_protection(
+        self,
+        *,
+        instance_id: str,
+        instance_status: str,
+        existing_link: dict[str, Any] | None,
+    ) -> bool | None:
+        """Detect whether an existing live deployment enforces Bearer auth.
+
+        Returns ``True`` if Bearer auth is confirmed active, ``False`` if confirmed inactive,
+        or ``None`` if the instance could not be probed (e.g., still booting, stopped, or
+        unreachable).
+        """
+        if instance_status not in _PROBEABLE_STATUSES:
+            return None
+
+        if (
+            existing_link is not None
+            and existing_link.get("access") == "public"
+            and isinstance(existing_link.get("url"), str)
+            and existing_link["url"]
+        ):
+            probe_url = f"{existing_link['url'].rstrip('/')}/invocations"
+            try:
+                resp = requests.get(probe_url, timeout=10.0, allow_redirects=False)
+                if resp.status_code == 401:
+                    return True
+                # MLflow's /invocations only accepts POST (405 on GET). Do not treat 200/404 as
+                # confirmed unauthenticated because an unsynced HTTPS proxy route can return them.
+                if resp.status_code in {400, 405, 415, 422}:
+                    return False
+            except requests.RequestException:
+                pass
+
+        if instance_id:
+            # Check both auth_proxy.py and /etc/runcrate/secrets.env (silently, never printing
+            # secrets). Exit 0 = auth confirmed; 1 = bootstrap dir exists with no auth; 2 = not
+            # initialized yet (indeterminate).
+            proxy_q = shlex.quote(REMOTE_AUTH_PROXY_PATH)
+            work_q = shlex.quote(REMOTE_WORK_DIR)
+            check_cmd = (
+                f"if [ -f {proxy_q} ] || "
+                "grep -qE '^(export[[:space:]]+)?MLFLOW_RUNCRATE_AUTH_TOKEN=.+' "
+                "/etc/runcrate/secrets.env 2>/dev/null; then exit 0; "
+                f"elif [ -d {work_q} ]; then exit 1; else exit 2; fi"
+            )
+            try:
+                res = self._client.exec_command(instance_id, check_cmd, timeout_ms=10_000)
+                if res.exit_code == 0:
+                    return True
+                if res.exit_code == 1:
+                    return False
+            except (RuncrateAPIError, RuncrateAuthError):
+                return None
+
+        return None
+
     def _upload_with_boot_retry(
         self,
         instance_id: str,
@@ -587,13 +733,21 @@ class RuncrateDeploymentClient(BaseDeploymentClient):
                     sources=cfg.endpoint_sources if cfg.endpoint_access == "ips" else None,
                 )
                 endpoint_url = str(link.get("url") or "")
-                if cfg.wait_ready and endpoint_url and cfg.endpoint_access == "public":
-                    self._wait_for_endpoint_ready(
-                        endpoint_url,
-                        instance_id=instance_id,
-                        deadline=deadline,
-                        poll_interval=cfg.poll_interval_seconds,
-                    )
+                if cfg.wait_ready:
+                    if endpoint_url and cfg.endpoint_access == "public":
+                        self._wait_for_endpoint_ready(
+                            endpoint_url,
+                            instance_id=instance_id,
+                            deadline=deadline,
+                            poll_interval=cfg.poll_interval_seconds,
+                        )
+                    else:
+                        self._wait_for_local_endpoint_ready(
+                            instance_id=instance_id,
+                            port=cfg.port,
+                            deadline=deadline,
+                            poll_interval=cfg.poll_interval_seconds,
+                        )
             else:
                 try:
                     link = self._client.create_instance_link(
@@ -688,7 +842,13 @@ class RuncrateDeploymentClient(BaseDeploymentClient):
         config: dict[str, Any] | None = None,
         endpoint: str | None = None,
     ) -> dict[str, Any]:
-        """Replace an existing Runcrate deployment using blue/green zero-downtime rollout."""
+        """Replace an existing Runcrate deployment via blue/green rollout.
+
+        Provisions and health-checks the replacement instance before terminating the previous
+        generation. Each update allocates a new instance HTTPS URL; ``client.predict()`` resolves
+        the active generation automatically, while direct HTTP callers holding a saved
+        ``endpoint_url`` should refresh it from the returned dict or ``get_deployment()``.
+        """
         del endpoint
         try:
             clean_name = validate_deployment_name(name)
@@ -728,13 +888,18 @@ class RuncrateDeploymentClient(BaseDeploymentClient):
             if isinstance(raw_region, str) and raw_region.strip()
             else self._default_region
         )
-        inherited_auth = self._auth_tokens.get(clean_name) or os.environ.get(_AUTH_TOKEN_ENV)
+        explicit_auth_provided = config is not None and "auth_token" in config
+        inherited_auth = self._auth_tokens.get(clean_name) or _clean_auth_token(
+            os.environ.get(_AUTH_TOKEN_ENV)
+        )
 
         # Preserve existing HTTPS link security (access, CIDRs, port) fail-closed across updates.
         inherited_port = self._preferred_ports.get(clean_name, DEFAULT_SERVING_PORT)
         inherited_access: EndpointAccess = "public"
         inherited_sources: tuple[str, ...] = ()
+        existing_link: dict[str, Any] | None = None
         current_id = str(current.get("id") or "")
+        current_status = str(current.get("status") or "").lower()
         if current_id:
             try:
                 current_links = self._client.list_instance_links(current_id)
@@ -760,6 +925,15 @@ class RuncrateDeploymentClient(BaseDeploymentClient):
                     inherited_sources = tuple(
                         str(s) for s in link_sources if isinstance(s, str) and s.strip()
                     )
+            elif config is None or "endpoint_access" not in config:
+                logger.warning(
+                    "Existing instance %s for deployment %r has no HTTPS link yet; "
+                    "replacement will default to endpoint_access=%r. Pass "
+                    "config={'endpoint_access': ...} to override.",
+                    current_id,
+                    clean_name,
+                    inherited_access,
+                )
 
         try:
             cfg = parse_deployment_config(
@@ -774,6 +948,38 @@ class RuncrateDeploymentClient(BaseDeploymentClient):
             )
         except ValueError as exc:
             raise MlflowException(str(exc), error_code=INVALID_PARAMETER_VALUE) from exc
+
+        # Prevent silent cross-process Bearer auth downgrade when auth_token was originally
+        # passed via config (not MLFLOW_RUNCRATE_AUTH_TOKEN).
+        if not explicit_auth_provided and inherited_auth is None:
+            auth_protected = self._detect_existing_auth_protection(
+                instance_id=current_id,
+                instance_status=current_status,
+                existing_link=existing_link,
+            )
+            if auth_protected is True:
+                raise MlflowException(
+                    f"Deployment {clean_name!r} (instance {current_id}) is protected by Bearer "
+                    f"token authentication, but no 'auth_token' was supplied in config or "
+                    f"{_AUTH_TOKEN_ENV} (tokens passed via config are not persisted across "
+                    f"processes). Pass config={{'auth_token': '<token>'}} or set "
+                    f"{_AUTH_TOKEN_ENV} to preserve authentication, or explicitly pass "
+                    "config={'auth_token': None} to disable Bearer authentication.",
+                    error_code=INVALID_PARAMETER_VALUE,
+                )
+            if auth_protected is None:
+                logger.warning(
+                    "Could not verify whether existing deployment %r (instance %s) uses Bearer "
+                    "token authentication, and neither config['auth_token'] nor %s was set; "
+                    "creating replacement without Bearer authentication (endpoint_access=%r). "
+                    "Set %s or pass config={'auth_token': ...} to preserve Bearer auth across "
+                    "processes.",
+                    clean_name,
+                    current_id,
+                    _AUTH_TOKEN_ENV,
+                    cfg.endpoint_access,
+                    _AUTH_TOKEN_ENV,
+                )
 
         new_dep = self._provision_instance(
             deployment_name=clean_name,

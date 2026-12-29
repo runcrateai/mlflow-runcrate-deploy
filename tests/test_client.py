@@ -11,6 +11,7 @@ import pytest
 import requests
 
 from mlflow_runcrate.client import (
+    ExecResult,
     RuncrateAPIError,
     RuncrateAuthError,
     RuncrateClient,
@@ -302,3 +303,40 @@ def test_path_segment_rejects_traversal() -> None:
     client = RuncrateClient(api_key="rc_test")
     with pytest.raises(ValueError, match="disallowed path characters"):
         client.get_instance("../secrets")
+
+
+def test_exec_command_contract_validation_and_no_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    client = RuncrateClient(api_key="rc_test", max_retries=2, retry_backoff=0.01)
+    session = MagicMock()
+    session.request.return_value = _mock_response(200, {"data": {"exitCode": 0, "output": "ok\n"}})
+    monkeypatch.setattr(client, "_get_session", lambda: session)
+
+    res = client.exec_command("inst-1", "echo ok", timeout_ms=120_000)
+    assert res == ExecResult(exit_code=0, output="ok\n")
+    call_kwargs = session.request.call_args.kwargs
+    assert call_kwargs["json"] == {"command": "echo ok", "timeout": 60_000}
+
+    # POST /exec must never retry on 5xx.
+    session_5xx = MagicMock()
+    session_5xx.request.return_value = _mock_response(
+        502, {"error": {"code": "ssh_failed", "message": "booting"}}
+    )
+    monkeypatch.setattr(client, "_get_session", lambda: session_5xx)
+    with pytest.raises(RuncrateAPIError) as exc_info:
+        client.exec_command("inst-1", "echo ok")
+    assert exc_info.value.status_code == 502
+    assert session_5xx.request.call_count == 1
+
+    # Invalid exitCode type raises API error.
+    session_bad = MagicMock()
+    session_bad.request.return_value = _mock_response(
+        200, {"data": {"exitCode": True, "output": ""}}
+    )
+    monkeypatch.setattr(client, "_get_session", lambda: session_bad)
+    with pytest.raises(RuncrateAPIError, match="exitCode"):
+        client.exec_command("inst-1", "echo ok")
+
+    with pytest.raises(ValueError, match="non-empty"):
+        client.exec_command("inst-1", "   ")
+    with pytest.raises(ValueError, match="10,000"):
+        client.exec_command("inst-1", "x" * 10_001)

@@ -100,6 +100,10 @@ def test_launch_script_stays_within_runcrate_budget_and_never_embeds_secrets(
         assert secret_token not in script
         assert "hf_secret_value" not in script
         assert "MLFLOW_RUNCRATE_AUTH_TOKEN" in script
+        # auth_proxy.py marker is written early on boot for cross-process auth detection.
+        assert script.index("cat > /opt/mlflow-runcrate/auth_proxy.py") < script.index(
+            "pip_install "
+        )
         assert packed_script_cost(script) < RUNCRATE_CUSTOM_SCRIPT_COST_LIMIT
         assert base64.b64decode(encode_launch_script(script)).decode("utf-8") == script
 
@@ -304,6 +308,14 @@ def test_generated_auth_proxy_enforces_bearer_auth_over_loopback(tmp_path: Path)
             )
             raw_resp = raw_sock.recv(4096)
         assert raw_resp.startswith(b"HTTP/1.1 400 ")
+
+        # Unauthenticated GET /invocations -> 401 (contract used by cross-process auth detection)
+        conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=2.0)
+        conn.request("GET", "/invocations")
+        r_get_inv = conn.getresponse()
+        r_get_inv.read()
+        conn.close()
+        assert r_get_inv.status == 401
 
         # Valid bearer token -> 200 and Authorization stripped before upstream
         conn = http.client.HTTPConnection("127.0.0.1", proxy_port, timeout=2.0)

@@ -11,9 +11,9 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 ALLOWED_GPU_COUNTS: frozenset[int] = frozenset({1, 2, 4, 8})
-# Ports Runcrate reserves for SSH and platform services (src/lib/port-rules.ts).
+# Ports reserved by Runcrate for SSH and platform management services.
 RESERVED_INSTANCE_PORTS: frozenset[int] = frozenset({22, 7681, 10010, 10011, 25443})
-# Ports published by port-mapped hosts and containers for HTTPS links (src/lib/machine-access.ts).
+# Ports published by port-mapped hosts and containers for public HTTPS links.
 PORT_MAPPED_LINK_PORTS: frozenset[int] = frozenset({3000, 5000, 7860, 8000, 8080, 8888})
 
 DEFAULT_GPU_TYPE = "H100"

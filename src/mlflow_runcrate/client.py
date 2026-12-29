@@ -118,6 +118,14 @@ class DeleteResult:
     message: str | None = None
 
 
+@dataclass(frozen=True)
+class ExecResult:
+    """Result of ``POST /api/v1/instances/{id}/exec``."""
+
+    exit_code: int
+    output: str
+
+
 def normalize_api_url(api_url: str | None, *, allow_insecure_http: bool = False) -> str:
     """Validate and normalize the Runcrate v1 API base URL."""
     raw = (api_url or os.environ.get("RUNCRATE_API_URL") or DEFAULT_API_URL).strip()
@@ -698,6 +706,41 @@ class RuncrateClient:
                 f"Unexpected response from POST /instances/{instance_id}/upload."
             )
         return data
+
+    def exec_command(
+        self,
+        instance_id: str,
+        command: str,
+        *,
+        timeout_ms: int = 15_000,
+    ) -> ExecResult:
+        """Call ``POST /api/v1/instances/{id}/exec`` to run a command on a running VM."""
+        seg = _encode_path_segment(instance_id, "instance_id")
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command must be a non-empty string.")
+        if len(command) > 10_000:
+            raise ValueError("command exceeds Runcrate's 10,000-character limit.")
+        clamped_ms = max(1_000, min(int(timeout_ms), 60_000))
+        http_timeout = max(self._timeout, (clamped_ms / 1000.0) + 10.0)
+        data = self.request(
+            "POST",
+            f"/instances/{seg}/exec",
+            body={"command": command, "timeout": clamped_ms},
+            timeout=http_timeout,
+            retry_on_5xx=False,
+        )
+        if not isinstance(data, dict):
+            raise RuncrateAPIError(
+                f"Unexpected response from POST /instances/{instance_id}/exec."
+            )
+        raw_code = data.get("exitCode")
+        if isinstance(raw_code, bool) or not isinstance(raw_code, int):
+            raise RuncrateAPIError(
+                f"POST /instances/{instance_id}/exec response missing integer exitCode."
+            )
+        raw_output = data.get("output")
+        output = raw_output if isinstance(raw_output, str) else ""
+        return ExecResult(exit_code=raw_code, output=output)
 
 
 def _numeric_rate(offer: dict[str, Any]) -> float | None:

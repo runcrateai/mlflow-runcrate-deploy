@@ -18,6 +18,7 @@ from urllib.parse import unquote, urlparse
 from mlflow_runcrate.config import RESERVED_INSTANCE_PORTS, DeploymentConfig
 
 REMOTE_WORK_DIR = "/opt/mlflow-runcrate"
+REMOTE_AUTH_PROXY_PATH = f"{REMOTE_WORK_DIR}/auth_proxy.py"
 REMOTE_MODEL_DIR = f"{REMOTE_WORK_DIR}/model"
 REMOTE_MODEL_DIR_FILE = f"{REMOTE_WORK_DIR}/model_dir.txt"
 REMOTE_BUNDLE_B64_PATH = f"{REMOTE_WORK_DIR}/model.tar.gz.b64"
@@ -26,7 +27,7 @@ REMOTE_LOG_PATH = "/var/log/mlflow-runcrate.log"
 
 # Keep single POST /api/v1/instances/{id}/upload JSON bodies safely below the 1 MB route cap.
 MAX_UPLOAD_B64_BYTES = 750_000
-# Runcrate caps custom launch script packedCost at 5,000 (src/lib/providers/launch-script-pack.ts).
+# Runcrate caps custom launch script packed cost at 5,000 units.
 RUNCRATE_CUSTOM_SCRIPT_COST_LIMIT = 5_000
 
 _REMOTE_SCHEMES = frozenset(
@@ -238,7 +239,7 @@ def choose_internal_port(public_port: int) -> int:
 
 
 def packed_script_cost(script: str) -> int:
-    """Compute Runcrate's exact launch-script size budget metric (launch-script-pack.ts)."""
+    """Compute Runcrate's compressed launch-script size budget metric."""
     compressed = gzip.compress(script.encode("utf-8"), compresslevel=9)
     return math.ceil((len(compressed) * 16) / 9)
 
@@ -298,6 +299,87 @@ def render_launch_script(
         ),
         f"mkdir -p {shlex.quote(REMOTE_WORK_DIR)} {shlex.quote(REMOTE_MODEL_DIR)}",
     ]
+
+    if use_proxy:
+        lines.extend(
+            [
+                f"cat > {shlex.quote(REMOTE_AUTH_PROXY_PATH)} <<'PROXYEOF'",
+                "import hmac, http.client, http.server, os",
+                f"PUB={config.port}; UP={bind_port}; MAX_BODY=67108864",
+                "TOK=os.environ.get('MLFLOW_RUNCRATE_AUTH_TOKEN','')",
+                (
+                    "SKIP={'host','connection','keep-alive','proxy-authenticate',"
+                    "'proxy-authorization','te','trailers','transfer-encoding','upgrade'}"
+                ),
+                "class H(http.server.BaseHTTPRequestHandler):",
+                "    protocol_version='HTTP/1.1'",
+                "    timeout=60",
+                "    def _send(self, code, body=b'', ctype=None):",
+                "        self.close_connection=True",
+                "        self.send_response(code)",
+                "        if ctype: self.send_header('Content-Type', ctype)",
+                "        self.send_header('Content-Length', str(len(body)))",
+                "        self.send_header('Connection', 'close')",
+                "        self.end_headers()",
+                "        if body: self.wfile.write(body)",
+                "    def _go(self, m):",
+                "        self.close_connection=True",
+                "        p=self.path.split('?',1)[0]",
+                "        if not (m=='GET' and p in ('/ping','/health')):",
+                "            a=self.headers.get('Authorization','')",
+                (
+                    "            ok=bool(TOK) and a.startswith('Bearer ') "
+                    "and hmac.compare_digest(a[7:],TOK)"
+                ),
+                "            if not ok:",
+                (
+                    "                self._send("
+                    "401,b'{\"error\":\"Unauthorized\"}','application/json')"
+                ),
+                "                return",
+                "        if self.headers.get_all('Transfer-Encoding'):",
+                "            self._send(411); return",
+                "        cl=self.headers.get_all('Content-Length') or []",
+                "        if len(cl)>1:",
+                "            self._send(400); return",
+                "        raw_cl=cl[0].strip() if cl else '0'",
+                "        if not raw_cl.isascii() or not raw_cl.isdigit():",
+                "            self._send(400); return",
+                "        n=int(raw_cl)",
+                "        if m=='GET' and n>0:",
+                "            self._send(400); return",
+                "        if n>MAX_BODY:",
+                "            self._send(413); return",
+                "        body=self.rfile.read(n) if n>0 else None",
+                "        if n>0 and (body is None or len(body)!=n):",
+                "            self._send(400); return",
+                (
+                    "        hdrs={k:v for k,v in self.headers.items() "
+                    "if k.lower() not in SKIP "
+                    "and k.lower() not in ('authorization','content-length','expect')}"
+                ),
+                "        c=http.client.HTTPConnection('127.0.0.1',UP,timeout=300)",
+                "        try:",
+                "            c.request(m,self.path,body=body,headers=hdrs)",
+                "            r=c.getresponse(); d=r.read()",
+                "            self.send_response(r.status)",
+                "            for k,v in r.getheaders():",
+                "                if k.lower() not in SKIP and k.lower()!='content-length':",
+                "                    self.send_header(k,v)",
+                "            self.send_header('Content-Length',str(len(d)))",
+                "            self.send_header('Connection','close')",
+                "            self.end_headers(); self.wfile.write(d)",
+                "        except Exception:",
+                "            self._send(502)",
+                "        finally:",
+                "            c.close()",
+                "    def do_GET(self): self._go('GET')",
+                "    def do_POST(self): self._go('POST')",
+                "    def log_message(self,*a): pass",
+                "http.server.ThreadingHTTPServer(('0.0.0.0',PUB),H).serve_forever()",
+                "PROXYEOF",
+            ]
+        )
 
     if config.use_system_python:
         lines.extend(
@@ -398,89 +480,9 @@ def render_launch_script(
     lines.append(serve_cmd)
 
     if use_proxy:
-        proxy_path = f"{REMOTE_WORK_DIR}/auth_proxy.py"
-        lines.extend(
-            [
-                f"cat > {shlex.quote(proxy_path)} <<'PROXYEOF'",
-                "import hmac, http.client, http.server, os",
-                f"PUB={config.port}; UP={bind_port}; MAX_BODY=67108864",
-                "TOK=os.environ.get('MLFLOW_RUNCRATE_AUTH_TOKEN','')",
-                (
-                    "SKIP={'host','connection','keep-alive','proxy-authenticate',"
-                    "'proxy-authorization','te','trailers','transfer-encoding','upgrade'}"
-                ),
-                "class H(http.server.BaseHTTPRequestHandler):",
-                "    protocol_version='HTTP/1.1'",
-                "    timeout=60",
-                "    def _send(self, code, body=b'', ctype=None):",
-                "        self.close_connection=True",
-                "        self.send_response(code)",
-                "        if ctype: self.send_header('Content-Type', ctype)",
-                "        self.send_header('Content-Length', str(len(body)))",
-                "        self.send_header('Connection', 'close')",
-                "        self.end_headers()",
-                "        if body: self.wfile.write(body)",
-                "    def _go(self, m):",
-                "        self.close_connection=True",
-                "        p=self.path.split('?',1)[0]",
-                "        if not (m=='GET' and p in ('/ping','/health')):",
-                "            a=self.headers.get('Authorization','')",
-                (
-                    "            ok=bool(TOK) and a.startswith('Bearer ') "
-                    "and hmac.compare_digest(a[7:],TOK)"
-                ),
-                "            if not ok:",
-                (
-                    "                self._send("
-                    "401,b'{\"error\":\"Unauthorized\"}','application/json')"
-                ),
-                "                return",
-                "        if self.headers.get_all('Transfer-Encoding'):",
-                "            self._send(411); return",
-                "        cl=self.headers.get_all('Content-Length') or []",
-                "        if len(cl)>1:",
-                "            self._send(400); return",
-                "        raw_cl=cl[0].strip() if cl else '0'",
-                "        if not raw_cl.isascii() or not raw_cl.isdigit():",
-                "            self._send(400); return",
-                "        n=int(raw_cl)",
-                "        if m=='GET' and n>0:",
-                "            self._send(400); return",
-                "        if n>MAX_BODY:",
-                "            self._send(413); return",
-                "        body=self.rfile.read(n) if n>0 else None",
-                "        if n>0 and (body is None or len(body)!=n):",
-                "            self._send(400); return",
-                (
-                    "        hdrs={k:v for k,v in self.headers.items() "
-                    "if k.lower() not in SKIP "
-                    "and k.lower() not in ('authorization','content-length','expect')}"
-                ),
-                "        c=http.client.HTTPConnection('127.0.0.1',UP,timeout=300)",
-                "        try:",
-                "            c.request(m,self.path,body=body,headers=hdrs)",
-                "            r=c.getresponse(); d=r.read()",
-                "            self.send_response(r.status)",
-                "            for k,v in r.getheaders():",
-                "                if k.lower() not in SKIP and k.lower()!='content-length':",
-                "                    self.send_header(k,v)",
-                "            self.send_header('Content-Length',str(len(d)))",
-                "            self.send_header('Connection','close')",
-                "            self.end_headers(); self.wfile.write(d)",
-                "        except Exception:",
-                "            self._send(502)",
-                "        finally:",
-                "            c.close()",
-                "    def do_GET(self): self._go('GET')",
-                "    def do_POST(self): self._go('POST')",
-                "    def log_message(self,*a): pass",
-                "http.server.ThreadingHTTPServer(('0.0.0.0',PUB),H).serve_forever()",
-                "PROXYEOF",
-                (
-                    f'nohup "$PY" {shlex.quote(proxy_path)} '
-                    f"</dev/null >>{shlex.quote(REMOTE_LOG_PATH)} 2>&1 &"
-                ),
-            ]
+        lines.append(
+            f'nohup "$PY" {shlex.quote(REMOTE_AUTH_PROXY_PATH)} '
+            f"</dev/null >>{shlex.quote(REMOTE_LOG_PATH)} 2>&1 &"
         )
 
     script = "\n".join(lines) + "\n"
